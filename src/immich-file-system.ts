@@ -41,106 +41,32 @@ export class ImmichFileSystem implements VirtualFileSystem {
     }
 
     async setAttributes(filename: string, mtime: number): Promise<void> {
+        // This method is called when the SFTP client sends a SETSTAT command
+        // after uploading a file. SETSTAT is used to set file attributes like
+        // modification time. FolderSync (Android) sends SETSTAT after CLOSE,
+        // which triggers the actual upload to Immich.
+        //
+        // NOTE: iOS clients do NOT send SETSTAT — they only send OPEN, WRITE,
+        // CLOSE. For those clients, the upload is triggered directly from
+        // writeFile() (called by the CLOSE handler). This method is therefore
+        // only needed for clients that send SETSTAT but the upload hasn't
+        // happened yet (i.e. the file is still in the uploadQueue).
 
-        // Check if the file exists in the upload queue
+        // Check if the file is still waiting in the upload queue.
+        // If writeFile() already triggered the upload (iOS path), the file
+        // will no longer be in the queue and we can skip this entirely.
         const fileEntry = this.uploadQueue.find(f => f.filename === filename);
         if (!fileEntry) {
-            throw new Error(`File not found in upload queue: ${filename}`);
+            // Already uploaded via writeFile() — nothing to do here.
+            console.log(`SETSTAT: '${filename}' already uploaded, skipping.`);
+            return;
         }
 
-        // Get the album from the cache
-        const album = await this.getAlbumFromCache(filename, false);
-
-        // Calculate SHA-1 checksum of the buffer
-        const hash = crypto.createHash('sha1');
-        await pipeline(fs.createReadStream(fileEntry.tmpFile.name), hash);
-        const checksum = hash.digest('base64');
-
-        // Check if the asset already exists using bulk-upload-check
-        const bulkCheckResponse = await this.immichRequest({
-            method: 'POST',
-            endpoint: 'assets/bulk-upload-check',
-            data: JSON.stringify({
-                assets: [
-                    {
-                        checksum: checksum,
-                        id: filename,
-                    }
-                ]
-            }),
-            logAction: 'Bulk upload check'
-        });
-
-        // Parse response
-        const result = bulkCheckResponse.results[0];
-        const action = result.action;
-        let assetId = result.assetId;
-        const isTrashed = result.isTrashed;
-        const reason = result.reason;
-        console.log(`Bulk check result for '${filename}': action=${action}, assetId=${assetId}, isTrashed=${isTrashed}, reason=${reason}`);
-
-        // If the asset doen't exist, upload it
-        if (action == "accept") {
-
-            // Prepare form data
-            const data = new FormData();
-            const isoWithOffset = DateTime.fromSeconds(mtime, { zone: config.TZ }).toISO();
-            data.append('fileModifiedAt', isoWithOffset);
-            data.append('fileCreatedAt', isoWithOffset);
-            data.append('deviceAssetId', filename); // Use fileName as deviceAssetId
-            data.append('deviceId', 'immich-sftp-server');
-            data.append('albumId', album.id);
-
-            // Add stream from tmp file
-            const readStream = fs.createReadStream(fileEntry.tmpFile.name);
-            data.append('assetData', readStream, { filename: filename });
-
-            // Send the upload request to Immich
-            const uploadResponse = await this.immichRequest({
-                method: 'POST',
-                endpoint: 'assets',
-                data: data,
-                logAction: 'Upload asset'
-            });
-
-            // Close tmp file after successful upload
-            fileEntry.tmpFile.removeCallback();
-
-            // Get the new asset id
-            assetId = uploadResponse.id;
-        }
-
-        //Restore the asset if it is in the trash
-        if (action == "reject" && isTrashed == true) {
-
-            //Remove the trashed asset from other albums, in case it has some
-            const assigedAlbums = await this.fetchAlbumsForAssetId(assetId);
-            if (assigedAlbums && assigedAlbums.length > 0) {
-                for (const assigedAlbum of assigedAlbums) {
-                    await this.removeAssetFromAlbum(assigedAlbum, assetId);
-                }
-            }
-
-            //Restore the asset from the trash
-            await this.immichRequest({
-                method: 'POST',
-                endpoint: 'trash/restore/assets',
-                data: JSON.stringify({ ids: [assetId] }),
-                logAction: 'Restore asset'
-            });
-        }
-
-        // Add the new asset to the album
-        const addAssetResponse = await this.immichRequest({
-            method: 'PUT',
-            endpoint: `albums/${album.id}/assets`,
-            data: JSON.stringify({
-                ids: [assetId]
-            }),
-            logAction: 'Add asset to album'
-        });
-
+        // File is still in queue (FolderSync path) — upload it now with the
+        // correct mtime provided by the client's SETSTAT command.
+        await this.uploadFileFromQueue(filename, mtime);
     }
+
     async listFiles(currentDir: string): Promise<Array<{ name: string; isDir: boolean; size: number; mtime: number }>> {
         try {
             if (currentDir == "/") {
@@ -197,9 +123,141 @@ export class ImmichFileSystem implements VirtualFileSystem {
         await pipeline(responseStream, writeStream);
         return tmpFile;
     }
+
     async writeFile(filename: string, tmpFile: tmp.FileResult): Promise<void> {
+        // This is called by the CLOSE handler in sftp-server.ts when the SFTP
+        // client closes a file handle that had data written to it (writeTmpFile != null).
+        //
+        // ORIGINAL BEHAVIOUR:
+        //   writeFile() only added the file to uploadQueue.
+        //   The actual upload to Immich happened later in setAttributes() when the
+        //   client sent a SETSTAT command. FolderSync (Android) always sends SETSTAT,
+        //   so it worked. iOS clients never send SETSTAT — so the upload never happened.
+        //
+        // FIX:
+        //   We now trigger the upload directly here on CLOSE, using the file's
+        //   current modification time (Date.now()) as a fallback timestamp.
+        //   If the client later sends SETSTAT with a more accurate mtime, setAttributes()
+        //   will detect the file is no longer in the queue and skip the re-upload.
+        //   This means all SFTP clients work regardless of whether they send SETSTAT.
+
+        // Add to queue first (needed by uploadFileFromQueue)
         this.uploadQueue.push({ filename, tmpFile });
+
+        // Use current time as mtime fallback (seconds since epoch).
+        // If the client sends SETSTAT afterwards, it will be a no-op.
+        const mtimeFallback = Math.floor(Date.now() / 1000);
+
+        console.log(`CLOSE triggered upload for: '${filename}' (mtime fallback: ${mtimeFallback})`);
+        await this.uploadFileFromQueue(filename, mtimeFallback);
     }
+
+    // uploadFileFromQueue: the shared upload logic used by both writeFile() and setAttributes().
+    // Reads the file from the uploadQueue, checksums it, uploads to Immich, and adds to album.
+    private async uploadFileFromQueue(filename: string, mtime: number): Promise<void> {
+
+        // Get the file entry from the upload queue
+        const fileEntry = this.uploadQueue.find(f => f.filename === filename);
+        if (!fileEntry) {
+            throw new Error(`File not found in upload queue: ${filename}`);
+        }
+
+        // Remove from queue immediately to prevent double-upload
+        this.uploadQueue = this.uploadQueue.filter(f => f.filename !== filename);
+
+        // Get the album from the cache
+        const album = await this.getAlbumFromCache(filename, false);
+
+        // Calculate SHA-1 checksum of the buffer
+        const hash = crypto.createHash('sha1');
+        await pipeline(fs.createReadStream(fileEntry.tmpFile.name), hash);
+        const checksum = hash.digest('base64');
+
+        // Check if the asset already exists using bulk-upload-check
+        const bulkCheckResponse = await this.immichRequest({
+            method: 'POST',
+            endpoint: 'assets/bulk-upload-check',
+            data: JSON.stringify({
+                assets: [
+                    {
+                        checksum: checksum,
+                        id: filename,
+                    }
+                ]
+            }),
+            logAction: 'Bulk upload check'
+        });
+
+        // Parse response
+        const result = bulkCheckResponse.results[0];
+        const action = result.action;
+        let assetId = result.assetId;
+        const isTrashed = result.isTrashed;
+        const reason = result.reason;
+        console.log(`Bulk check result for '${filename}': action=${action}, assetId=${assetId}, isTrashed=${isTrashed}, reason=${reason}`);
+
+        // If the asset doesn't exist, upload it
+        if (action == "accept") {
+
+            // Prepare form data
+            const data = new FormData();
+            const isoWithOffset = DateTime.fromSeconds(mtime, { zone: config.TZ }).toISO();
+            data.append('fileModifiedAt', isoWithOffset);
+            data.append('fileCreatedAt', isoWithOffset);
+            data.append('deviceAssetId', filename); // Use fileName as deviceAssetId
+            data.append('deviceId', 'immich-sftp-server');
+            data.append('albumId', album.id);
+
+            // Add stream from tmp file
+            const readStream = fs.createReadStream(fileEntry.tmpFile.name);
+            data.append('assetData', readStream, { filename: filename });
+
+            // Send the upload request to Immich
+            const uploadResponse = await this.immichRequest({
+                method: 'POST',
+                endpoint: 'assets',
+                data: data,
+                logAction: 'Upload asset'
+            });
+
+            // Close tmp file after successful upload
+            fileEntry.tmpFile.removeCallback();
+
+            // Get the new asset id
+            assetId = uploadResponse.id;
+        }
+
+        //Restore the asset if it is in the trash
+        if (action == "reject" && isTrashed == true) {
+
+            //Remove the trashed asset from other albums, in case it has some
+            const assigedAlbums = await this.fetchAlbumsForAssetId(assetId);
+            if (assigedAlbums && assigedAlbums.length > 0) {
+                for (const assigedAlbum of assigedAlbums) {
+                    await this.removeAssetFromAlbum(assigedAlbum, assetId);
+                }
+            }
+
+            //Restore the asset from the trash
+            await this.immichRequest({
+                method: 'POST',
+                endpoint: 'trash/restore/assets',
+                data: JSON.stringify({ ids: [assetId] }),
+                logAction: 'Restore asset'
+            });
+        }
+
+        // Add the new asset to the album
+        await this.immichRequest({
+            method: 'PUT',
+            endpoint: `albums/${album.id}/assets`,
+            data: JSON.stringify({
+                ids: [assetId]
+            }),
+            logAction: 'Add asset to album'
+        });
+    }
+
     async stat(filename: string): Promise<{ isDir: boolean; size: number; mtime: number; } | null> {
         // Determine if the path is a directory (album) or a file (asset)
         const pathInfo = this.extractPathInfo(filename);
@@ -294,13 +352,6 @@ export class ImmichFileSystem implements VirtualFileSystem {
 
     //Find albums and assets    
     private async fetchAlbums(): Promise<ImmichAlbum[]> {
-
-        //Parameter "shaerd":
-        // - not set: All albums owned by me, also when shared with other users
-        // - false: only own albums, that are not shared with other users
-        // - true: only shared albums, own and from other users shared with me
-
-        // Fetch albums from Immich API
         const response = await this.immichRequest({
             method: 'GET',
             endpoint: 'albums',
@@ -308,11 +359,9 @@ export class ImmichFileSystem implements VirtualFileSystem {
             skipResponseLog: true,
         });
 
-        //Process and filter albums
         return this.filterAlbums(response);
     }
     private async fetchAlbumsForAssetId(assetId: string): Promise<ImmichAlbum[]> {
-        // Check in which albums the asset is used
         const response = await this.immichRequest({
             method: 'GET',
             endpoint: `albums?assetId=${assetId}`,
@@ -320,24 +369,18 @@ export class ImmichFileSystem implements VirtualFileSystem {
             skipResponseLog: true,
         });
 
-        //Process and filter albums
         return this.filterAlbums(response);
     }
     private filterAlbums(response: any) {
-        // Map response to ImmichAlbum objects
         const albums: ImmichAlbum[] = response.map((item: any): ImmichAlbum => ({
             id: item.id,
             albumName: item.albumName,
             description: item.description,
         }));
 
-        // Filter out albums whose description contains "#nosync"
         let filteredAlbums = albums.filter(album => !album.description?.includes('#nosync'));
-
-        // Filter out albums with empty or invalid names
         filteredAlbums = filteredAlbums.filter(album => isValidFilename(album.albumName));
 
-        // Filter out duplicate album names (case-insensitive)
         const seenNames = new Set<string>();
         filteredAlbums = filteredAlbums.filter(album => {
             const lowerName = album.albumName.toLowerCase();
@@ -346,12 +389,10 @@ export class ImmichFileSystem implements VirtualFileSystem {
             return true;
         });
 
-        //Return filtered albums
         return filteredAlbums;
     }
 
     private async fetchAssetsForAlbum(album: ImmichAlbum): Promise<void> {
-        // Fetch assets
         const response = await this.immichRequest({
             method: 'GET',
             endpoint: `albums/${album.id}`,
@@ -359,14 +400,11 @@ export class ImmichFileSystem implements VirtualFileSystem {
             skipResponseLog: true,
         });
 
-        // Convert to ImmichAsset
         album.assets = response.assets.map((asset: any): ImmichAsset => {
-            
             if (!asset.exifInfo?.fileSizeInByte) {
-                console.warn(`Asset ${asset.originalFileName} (${asset.id}) has no exifInfo.fileSizeInByte, using 0 as fallback.`);                
+                console.warn(`Asset ${asset.originalFileName} (${asset.id}) has no exifInfo.fileSizeInByte, using 0 as fallback.`);
             }
-
-            return{
+            return {
                 id: asset.id,
                 originalFileName: asset.originalFileName,
                 fileCreatedAt: asset.fileCreatedAt,
@@ -377,21 +415,13 @@ export class ImmichFileSystem implements VirtualFileSystem {
         });
     }
     private extractPathInfo(filePath: string): { albumName: string; fileName: string | null } {
-        // Entfernt führende und doppelte Slashes, z. B. aus "//Pflanzen/..." → "Pflanzen/..."
         const cleanedPath = filePath.replace(/^\/+|\/+$/g, "");
-
-        const parts = cleanedPath.split('/').filter(Boolean); // Entfernt leere Segmente
+        const parts = cleanedPath.split('/').filter(Boolean);
 
         if (parts.length === 1) {
-            return {
-                albumName: parts[0],
-                fileName: null,
-            };
+            return { albumName: parts[0], fileName: null };
         } else if (parts.length === 2) {
-            return {
-                albumName: parts[0],
-                fileName: parts[1],
-            };
+            return { albumName: parts[0], fileName: parts[1] };
         } else {
             throw new Error(`Ungültiger Pfad: "${filePath}" – Erwartet 1 oder 2 Segmente.`);
         }
@@ -401,52 +431,37 @@ export class ImmichFileSystem implements VirtualFileSystem {
         if (!album) {
             throw new Error(`Album not found for filename: ${filename}`);
         }
-
         return album;
     }
     private async getAlbumOrNullFromCache(filename: string, refreshCache: boolean): Promise<ImmichAlbum | null> {
-        // If albums are not cached, fetch them
         if (this.albumsCache.length === 0 || refreshCache) {
             this.albumsCache = await this.fetchAlbums();
         }
-
-        // Find the album based on the current directory
         const folderName = this.extractPathInfo(filename).albumName;
         return this.albumsCache.find(a => a.albumName === folderName) || null;
     }
     private async getAssetFromCache(filename: string, refreshAssetsForThisAlbum: boolean): Promise<ImmichAsset> {
         const asset = await this.getAssetOrNullFromCache(filename, refreshAssetsForThisAlbum);
-        if (asset) {
-            return asset;
-        }
+        if (asset) return asset;
         throw new Error(`Asset not found for filename: ${filename}`);
     }
     private async getAssetOrNullFromCache(filename: string, refreshAssetsForThisAlbum: boolean): Promise<ImmichAsset | null> {
-        //Get the album from the cache
         const album = await this.getAlbumOrNullFromCache(filename, false);
         if (!album) return null;
 
-        // If the album has no assets, fetch them
         if ((album.assets?.length ?? 0) === 0 || refreshAssetsForThisAlbum) {
             await this.fetchAssetsForAlbum(album);
         }
 
-        // Find the asset in the album based on the original file name
         const assetFileName = this.extractPathInfo(filename).fileName;
         return album.assets?.find(a => a.originalFileName === assetFileName) || null;
     }
     private async deleteAsset(album: ImmichAlbum, asset: ImmichAsset): Promise<void> {
-        // Check in which albums the asset is used
         const albumsForAsset = await this.fetchAlbumsForAssetId(asset.id);
 
-        // If the asset is in other albums
         if (albumsForAsset && albumsForAsset.length > 1) {
-
-            // Remove asset from album
             await this.removeAssetFromAlbum(album, asset.id);
-        }
-        else {
-            // Asset is used in only 1 or no album, delete it from Immich
+        } else {
             await this.immichRequest({
                 method: 'DELETE',
                 endpoint: 'assets',
@@ -456,7 +471,6 @@ export class ImmichFileSystem implements VirtualFileSystem {
         }
     }
     private async removeAssetFromAlbum(album: ImmichAlbum, assetId: string): Promise<void> {
-        // Remove asset from album
         await this.immichRequest({
             method: 'DELETE',
             endpoint: `albums/${album.id}/assets`,
@@ -465,9 +479,6 @@ export class ImmichFileSystem implements VirtualFileSystem {
         });
     }
 
-
-
-    // Remove trailing slashes from the Immich host URL
     private readonly baseUrl = config.immichHost.replace(/\/+$/, '');
     private async immichRequest({ method, endpoint, data, logAction, respAsStream = false, skipResponseLog = false }: { method: 'GET' | 'POST' | 'PUT' | 'DELETE', endpoint: string, data?: any, logAction: string, respAsStream?: boolean, skipResponseLog?: boolean }): Promise<any> {
         try {
@@ -485,18 +496,12 @@ export class ImmichFileSystem implements VirtualFileSystem {
                     ...(data instanceof FormData ? data.getHeaders?.() : { 'Content-Type': 'application/json' }),
                 },
                 data: data ?? undefined,
-
-                // stream = Streaming requested for download
-                // arraybuffer = Download requested without streaming
-                // json = Default for all other requests
                 responseType: respAsStream ? 'stream' : (isDownload ? 'arraybuffer' : 'json'),
             });
 
-            //Todo better implementation of logging
             if (skipResponseLog == true) {
                 console.log(`Received (${logAction}):`, response.status, '[Data skipped]');
-            }
-            else {
+            } else {
                 console.log(`Received (${logAction}):`, response.status, this.filterLogData(response.data));
             }
             return response.data;
@@ -511,24 +516,12 @@ export class ImmichFileSystem implements VirtualFileSystem {
     }
 
     private filterLogData(data: any): any {
-        // Filter sensitive data from the log
-        if (Buffer.isBuffer(data)) {
-            return '[Binary Data]'; // Mask the binary data as '[Binary Data]'
-        }
-        if (data instanceof Blob) {
-            return '[Blob]';  // For browsers, you can handle Blobs
-        }
-        // Hide FormData contents
-        if (data instanceof FormData) {
-            return '[FormData]';
-        }
-        // Handle edge cases where the data might be large and contain binary-like strings.
-        if (typeof data === 'string' && /[^\x00-\x7F]/.test(data)) {
-            return '[Non-ASCII Text]'; // Mask non-ASCII content as non-readable text
-        }
-        return data; // Return as is if not an object
+        if (Buffer.isBuffer(data)) return '[Binary Data]';
+        if (data instanceof Blob) return '[Blob]';
+        if (data instanceof FormData) return '[FormData]';
+        if (typeof data === 'string' && /[^\x00-\x7F]/.test(data)) return '[Non-ASCII Text]';
+        return data;
     }
-
 }
 
 
